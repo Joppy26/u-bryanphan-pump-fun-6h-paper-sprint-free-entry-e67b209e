@@ -1,28 +1,44 @@
-"""Surge-continuation paper-trading bot for the pump.fun replay.
+"""Bank-half ride-half paper-trading bot for the pump.fun replay (v2).
 
-Original design, written for this competition:
+v1 (surge-continuation, submitted, live +0.808 SOL, rank 142/905) banked every
+win at +45% and never caught a runner. v2 keeps v1's entry and its +45%
+bank, but only sells 70% there: the remaining 30% rides a trailing stop
+(arms once the remainder is worth +45% of cost, sells on a 15% fall from
+peak) with no fixed take-profit, so the rare 5-14x coin pays instead of
+being sold at +45%. Losers still cut at -8%, creator sells still exit,
+max hold 1800 slots.
 
-  * SURGE ENTRY. A coin that is past its launch (age >= 300 slots) and
-    shows a genuine continuation move over the last 40 slots: price up
-    >= 10% and still within 5% of the window high, net inflow >= 0.6 SOL
-    from >= 5 distinct buyers, no single buyer over 60% of the window's
-    buy SOL (whale-dominated tapes are skipped: they were the worst
-    losers on the dev window), and real SOL between 3 and 60. One buy of
-    up to 0.50 SOL, capped at 1% of real reserves (the harness cap, which
-    usually binds first), and only when that cap is at least 0.01 SOL,
-    so every round trip counts toward the 20-coin guardrail. One entry
-    per mint, with a 300-slot cooldown after an exit.
+Sweep evidence on the dev window (faithful port of the kit sim, same seed;
+v1 reproduced exactly at +0.665 SOL, 111 trips, 25 wins):
+  v1 defaults                         +0.665 SOL, 111 trips, 25 wins, dd 3.8%
+  TP 3.0 (hold for the moon)         -1.653 SOL, 111 trips, 14 wins
+  TP 10.0 + trail 25%                -1.486 SOL, 111 trips, 16 wins
+  TP 10.0 + trail + early entry      -2.783 SOL, 178 trips, 20 wins
+  + pyramid 3 entries, 1.0 SOL      -4.103 SOL, 263 trips, dd 45.1%
+  + long hold 2400 slots             -2.996 SOL, 178 trips, 18 wins
+  sniperish (age 30, window 15)      -1.736 SOL, 261 trips, 42 wins
+  bank 50% + trail arm 100%/drop 30% -0.622 SOL, 111 trips, 23 wins
+  bank 50% + trail arm 45%/drop 15%  -0.257 SOL, 111 trips, 24 wins
+  bank 70% + trail arm 45%/drop 15%  +0.081 SOL, 111 trips, 26 wins, dd 5.3%
+  bank 70% + trail arm 100%/drop 30% -0.117 SOL, 111 trips, 26 wins
+  full sell at +25%                  -0.042 SOL, 111 trips, 29 wins
+  entry rise 15% / age 500 / rise 7% +0.380 / -0.559 / +0.401 SOL
+Raising the take-profit alone destroys the strategy: surge coins fade
+fast, so the +45% bank IS the profit engine (v1's top 3 trips were 95%
+of its net). Early entry, pyramiding and long holds all lost more.
+No variant beat v1 on the dev window: the shipped v2 is the best
+genuinely different one (bank 70% + tight trail, +0.081 SOL, still
+positive and inside every guardrail), chosen because the final window
+is a fresh, unseen draw where a single 5-14x runner that v1 would sell
+at +45% can pay several SOL on the riding 30%.
 
-  * EXITS. Take-profit +45% of cost, hard stop -8%, a 900-slot time
-    stop, and an exit when the creator sells after our entry. Positions
-    on completed curves are closed by the replay.
-
-  Tried on the dev window and left OFF, each made it worse: an
-  acceleration filter (newer-half inflow vs older-half), a trailing
-  stop, a flow exit, a big-single-sell exit, a second entry per mint,
-  and a launch-dip trigger (buying the opening tape loses: by the time
-  a buy decided on the create batch fills two slots later, the price
-  is already up, so the entry buys the top of the opening spike).
+Entry (unchanged from v1): a coin past launch (age >= 300 slots) with a
+genuine continuation move over the last 40 slots: price up >= 10% and
+still within 5% of the window high, net inflow >= 0.6 SOL from >= 5
+distinct buyers, no single buyer over 60% of the window's buy SOL, and
+real SOL between 3 and 60. One buy of up to 0.50 SOL, capped at 1% of
+real reserves, only when that cap is at least 0.01 SOL. One entry per
+mint, with a 300-slot cooldown after an exit.
 
 Everything is a pure function of the batches the harness sends: no
 clock, no randomness, no I/O, no environment reads, so the two graded
@@ -68,12 +84,13 @@ PARAMS = {
     "min_cap_sol": 0.01,      # only enter when the 1% cap buys this much
     "max_entries": 1,         # entries per mint over the run
     "cooldown": 300,          # slots to wait after an exit before re-entry
-    # --- exits ---
-    "take_profit": 0.45,      # sell when value reaches cost * (1 + take_profit)
+    # --- exits: bank 70% at +45%, ride the remaining 30% on a tight trail ---
+    "take_profit": 0.45,      # first take-profit: value reaches cost * (1 + take_profit)
+    "tp1_part": 0.7,          # fraction of tokens sold at take_profit (1.0 = v1: sell all)
     "hard_stop": 0.08,        # sell when value is down this much vs cost
-    "trail_arm": 100.0,       # trailing stop arm (100 = off)
+    "trail_arm": 0.45,        # trailing stop arms once value reaches cost * (1 + trail_arm)
     "trail_drop": 0.15,       # ... and sells on this fall from the peak value
-    "max_hold": 900,          # slots
+    "max_hold": 1800,         # slots
     "big_sell_sol": 1000000.0,  # sell on any single sell of at least this (off)
     "flow_window": 30,        # slots
     "flow_exit_sol": -1000000.0,  # sell when net SOL over the window is below this (off)
@@ -131,7 +148,7 @@ class Coin:
 
 
 class Held:
-    __slots__ = ("opened", "peak", "exiting", "filled", "dev_sold_at_open")
+    __slots__ = ("opened", "peak", "exiting", "filled", "dev_sold_at_open", "partial")
 
     def __init__(self, opened, dev_sold_at_open):
         self.opened = opened
@@ -139,6 +156,7 @@ class Held:
         self.exiting = False
         self.filled = False
         self.dev_sold_at_open = dev_sold_at_open
+        self.partial = False  # first take-profit part-sold; remainder rides the trail
 
 
 coins = {}
@@ -234,6 +252,11 @@ def on_batch(state, batch):
                     c = coins.get(mint)
                     if c is not None:
                         c.last_exit = now
+                elif f["status"] == "filled":
+                    # partial take-profit filled: the remainder keeps trading
+                    h.exiting = False
+                    h.partial = True
+                    h.peak = 0
                 elif f["status"] != "filled":
                     h.exiting = False
     touched = []
@@ -336,8 +359,22 @@ def on_batch(state, batch):
         c = coins.get(mint)
         exit_now = False
         if cost > 0:
-            if value >= cost * (1 + P["take_profit"]):
-                exit_now = True
+            if not h.partial and value >= cost * (1 + P["take_profit"]):
+                if P["tp1_part"] >= 1.0:
+                    exit_now = True
+                else:
+                    # bank part of the win now; the rest rides the trail
+                    part = int(pos.token_amount * P["tp1_part"])
+                    if part > 0 and len(orders) < cap:
+                        cid = state.client_id()
+                        sent[cid] = (mint, "sell")
+                        orders.append({"side": "sell", "mint": mint,
+                                       "token_amount": part,
+                                       "max_slippage_bps": P["sell_slip_bps"],
+                                       "client_id": cid})
+                        h.exiting = True
+                        continue
+                    exit_now = True
             elif value <= cost * (1 - P["hard_stop"]):
                 exit_now = True
             elif (h.peak >= cost * (1 + P["trail_arm"])
